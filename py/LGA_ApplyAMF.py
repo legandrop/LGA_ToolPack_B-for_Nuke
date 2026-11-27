@@ -1,7 +1,7 @@
 """
 ____________________________________________________________________
 
-  LGA_ApplyAMF v0.18 | Lega
+  LGA_ApplyAMF v0.19 | Lega
 
   Crea en el Node Graph la cadena de color que declara el .amf del shot.
 
@@ -30,7 +30,8 @@ ____________________________________________________________________
       y sale en ACES2065-1.
 
   Nodos que sabe crear:
-    OCIOCDLTransform  <- el .cdl del plate (grade)
+    OCIOCDLTransform  <- el .cdl del plate (grade) o, si no llego, los
+                         valores del CDL embebidos en el .amf
     OCIOFileTransform <- el .clf que nombra el .amf (LMT)
     OCIOFileTransform <- el .cube del shot, cuando no hay nada de lo anterior
 
@@ -66,6 +67,17 @@ ____________________________________________________________________
         PROJA_1013_0800_VND_cbPlate_v004.amf
         PROJA_1013_0800_VND_cbPlate_v004.cdl
 
+  v0.19: Si el .amf pide un CDL y no llego el .cdl, se arma el
+         OCIOCDLTransform con los valores embebidos en el .amf (slope,
+         offset, power, saturation; read_from_file apagado), en el working
+         space que declara el .amf, y un cartel avisa que salio del .amf y que
+         hay que chequearlo contra el EditRef. Con .cdl y CDL embebido
+         distintos se usa el .cdl y se avisa. Un CDL o un LUT que no se puede
+         crear sube al cartel en vez de quedar solo en el log.
+         El gamut del EXR sale de las CROMATICIDADES del header y el
+         acesImageContainerFlag queda de respaldo: ERSO entrega EXR ACEScg
+         con el flag en 1 y la v0.18 los pasaba a ACES2065-1, que matchea peor
+         con el EditRef. Un EXR AP1 leido como ACES2065-1 vuelve a ACEScg.
   v0.18: Si el Read del que cuelga la cadena lee un EXR ACES2065-1 (AP0 en el
          header) con otro colorspace, lo pasa a ACES2065-1 dentro del mismo
          Undo y lo avisa en un cartel. Con el default scene_linear (ACEScg en
@@ -127,6 +139,7 @@ ____________________________________________________________________
 
 """
 
+import math
 import os
 import re
 import xml.etree.ElementTree as ET
@@ -547,6 +560,123 @@ def _target_space_from_description(description):
     return description.split(" to ")[-1].strip() or None
 
 
+def _floats(text, cantidad):
+    """'1.0 0.9 0.8' -> (1.0, 0.9, 0.8), o None si no son `cantidad` numeros.
+
+    NaN e infinito no cuentan como numeros: un CDL con eso no es un grade.
+    """
+    try:
+        valores = tuple(float(v) for v in (text or "").split())
+    except ValueError:
+        return None
+    if any(math.isnan(v) or math.isinf(v) for v in valores):
+        return None
+    return valores if len(valores) == cantidad else None
+
+
+def _read_embedded_cdl(element):
+    """Los valores del CDL que el .amf trae ADENTRO del <lookTransform>.
+
+    El AMF v2 lleva el grade entero embebido (<cdl:SOPNode> y <cdl:SatNode>),
+    asi que el .cdl suelto es una COPIA de lo mismo, redondeada a 4 decimales
+    (medido en ERSO: 1.04151 en el .amf, 1.0415 en el .cdl). Cuando el .cdl no
+    llega, estos valores alcanzan para armar el nodo.
+
+    Devuelve {slope, offset, power, saturation} o None si falta o no se puede
+    leer alguno. La saturacion es opcional en el estandar: sin SatNode (o con
+    el tag vacio) vale 1. Si el elemento trae mas de un SOPNode se usa el
+    PRIMERO, que es el que leen los lectores de CDL, y queda en el log.
+    """
+    crudos = {}
+    repetidos = set()
+    for child in element.iter():
+        tag = _local_tag(child).lower()
+        if tag in ("slope", "offset", "power", "saturation"):
+            if tag in crudos:
+                repetidos.add(tag)
+                continue
+            crudos[tag] = (child.text or "").strip()
+    if repetidos:
+        debug_print(
+            "  [AVISO] El CDL trae mas de un %s: se usa el primero."
+            % ", ".join(sorted(repetidos))
+        )
+    if not crudos.get("saturation"):
+        crudos.pop("saturation", None)
+
+    valores = {}
+    for clave in ("slope", "offset", "power"):
+        terna = _floats(crudos.get(clave), 3)
+        if terna is None:
+            debug_print(
+                "  [WARN] El CDL embebido en el .amf no trae un %s valido: %r"
+                % (clave, crudos.get(clave))
+            )
+            return None
+        valores[clave] = terna
+
+    if "saturation" in crudos:
+        sat = _floats(crudos["saturation"], 1)
+        if sat is None:
+            debug_print(
+                "  [WARN] El CDL embebido en el .amf no trae una saturation valida: %r"
+                % crudos["saturation"]
+            )
+            return None
+        valores["saturation"] = sat[0]
+    else:
+        valores["saturation"] = 1.0
+    return valores
+
+
+def read_cdl_file_values(cdl_path, cccid=None):
+    """Los valores de un <ColorCorrection> de un .cdl, mismo formato que arriba.
+
+    Con `cccid`, el de ese id: es el que va a cargar el nodo, asi que la
+    comparacion con el .amf tiene que ser contra ese y no contra el primero.
+    Sin `cccid` (o si no aparece), el primero.
+    """
+    try:
+        root = ET.parse(cdl_path).getroot()
+    except Exception as e:
+        debug_print("  [WARN] No se pudo parsear el .cdl: %s" % e)
+        return None
+    correcciones = [
+        element for element in root.iter() if _local_tag(element) == "ColorCorrection"
+    ]
+    if not correcciones:
+        return None
+    if cccid:
+        for element in correcciones:
+            if element.get("id") == cccid:
+                return _read_embedded_cdl(element)
+    return _read_embedded_cdl(correcciones[0])
+
+
+# Tolerancia para comparar el .cdl con el CDL embebido. El .cdl viene redondeado
+# a 4 decimales (error maximo 0.00005); una diferencia de 0.0005 ya es otro grade.
+_CDL_TOLERANCIA = 5e-4
+
+
+def cdl_values_differ(a, b):
+    """True si dos juegos de valores de CDL no son el mismo grade."""
+    for clave in ("slope", "offset", "power"):
+        for va, vb in zip(a[clave], b[clave]):
+            if abs(va - vb) > _CDL_TOLERANCIA:
+                return True
+    return abs(a["saturation"] - b["saturation"]) > _CDL_TOLERANCIA
+
+
+def _fmt_cdl(valores):
+    """Texto corto de un CDL para el log."""
+    return "slope=%s offset=%s power=%s sat=%s" % (
+        " ".join("%g" % v for v in valores["slope"]),
+        " ".join("%g" % v for v in valores["offset"]),
+        " ".join("%g" % v for v in valores["power"]),
+        "%g" % valores["saturation"],
+    )
+
+
 def _read_look_transform(element):
     """Interpreta un <lookTransform> del .amf.
 
@@ -560,6 +690,7 @@ def _read_look_transform(element):
         "working_space": None,
         "file": None,
         "has_cdl": False,
+        "cdl_values": None,
     }
 
     for child in element.iter():
@@ -572,6 +703,9 @@ def _read_look_transform(element):
             info["file"] = text
         elif tag in ("SOPNode", "SatNode", "SATNode", "cdlWorkingSpace"):
             info["has_cdl"] = True
+
+    if info["has_cdl"]:
+        info["cdl_values"] = _read_embedded_cdl(element)
 
     # El working space del CDL: se prefiere el transformId, que es estructurado.
     for child in element.iter():
@@ -603,14 +737,121 @@ def read_amf(amf_path):
     ]
 
 
-def build_effect_plan(look_dir, amf_path=None, cube_path=None):
+def _agregar(lista, texto):
+    """Suma un texto para el usuario sin repetirlo."""
+    if texto not in lista:
+        lista.append(texto)
+
+
+def _cdl_spec(index, amf_path, info, notas, avisos):
+    """El eslabon CDL de un <lookTransform>, o None si no se puede armar.
+
+    Prioridad: el .cdl hermano del .amf (como siempre) y, si no llego o no se
+    puede leer, los valores embebidos en el .amf. Si estan los dos y no dicen lo
+    mismo, se usa el .cdl y se avisa: alguien tiene que mirar cual es el bueno.
+    """
+    espacio = info["working_space"] or AMF_WORKING_SPACE
+    embebido = info.get("cdl_values")
+    nombre_amf = os.path.basename(amf_path)
+    cdl_path = sibling_look_file(amf_path, ".cdl")
+
+    if cdl_path:
+        cccid = read_cccid(cdl_path)
+        del_archivo = read_cdl_file_values(cdl_path, cccid)
+        if del_archivo is None and embebido:
+            # Un .cdl que no se puede leer deja al nodo con error; los valores
+            # del .amf son el mismo grade y si se pueden usar.
+            debug_print(
+                "    %d. [AVISO] %s no se puede leer: se usan los valores del .amf."
+                % (index, os.path.basename(cdl_path))
+            )
+            _agregar(
+                notas,
+                "%s could not be read, so the CDL was taken from the values "
+                "inside %s (working space %s).\nCheck the result against the "
+                "EditRef." % (os.path.basename(cdl_path), nombre_amf, espacio),
+            )
+            return _spec_cdl_embebido(index, info, embebido, espacio)
+
+        debug_print(
+            "    %d. [APLICAR] CDL -> %s (working space: %s)"
+            % (index, os.path.basename(cdl_path), info["working_space"] or "sin declarar")
+        )
+        if embebido and del_archivo and cdl_values_differ(embebido, del_archivo):
+            debug_print("       [AVISO] El .cdl y el CDL del .amf NO coinciden:")
+            debug_print("         .cdl : %s" % _fmt_cdl(del_archivo))
+            debug_print("         .amf : %s" % _fmt_cdl(embebido))
+            # Es una nota y no un aviso de "NOT correct": la cadena quedo bien
+            # armada con el .cdl, lo que hay es una duda sobre cual vale.
+            _agregar(
+                notas,
+                "%s and the CDL inside %s have different values.\nThe .cdl was "
+                "used: check the result against the EditRef."
+                % (os.path.basename(cdl_path), nombre_amf),
+            )
+        return {
+            "type": "OCIOCDLTransform",
+            "file": cdl_path,
+            "cccid": cccid,
+            "working_space": espacio,
+            "label": "CDL",
+        }
+
+    if embebido:
+        _agregar(
+            notas,
+            "No .cdl file came with %s, so the CDL was taken from the values "
+            "inside the .amf (working space %s).\n"
+            "Check the result against the EditRef." % (nombre_amf, espacio),
+        )
+        return _spec_cdl_embebido(index, info, embebido, espacio)
+
+    debug_print(
+        "    %d. [ERROR] El .amf pide un CDL, no hay .cdl hermano y no trae "
+        "valores embebidos" % index
+    )
+    _agregar(
+        avisos,
+        "%s asks for a CDL, but there is no .cdl file and the .amf does not "
+        "carry the CDL values: the CDL was NOT created" % nombre_amf,
+    )
+    return None
+
+
+def _spec_cdl_embebido(index, info, embebido, espacio):
+    """El eslabon CDL armado con los valores del .amf, sin archivo."""
+    debug_print(
+        "    %d. [APLICAR] CDL embebido en el .amf (working space: %s)"
+        % (index, info["working_space"] or "sin declarar")
+    )
+    debug_print("         %s" % _fmt_cdl(embebido))
+    return {
+        "type": "OCIOCDLTransform",
+        "file": None,
+        "cdl_values": embebido,
+        "cccid": None,
+        "working_space": espacio,
+        "label": "CDL\n(from AMF)",
+    }
+
+
+def build_effect_plan(look_dir, amf_path=None, cube_path=None, notas=None, avisos=None):
     """Arma la lista de nodos a crear, en orden.
 
     Con .amf: se respeta el orden y el applied de cada lookTransform, y se
     toman working space y nombre de archivo de ahi. El .cdl se resuelve como
-    hermano del .amf elegido. Sin .amf: plan fijo por extension (.cdl + LMT,
+    hermano del .amf elegido y, si no llego, se usan los valores del CDL
+    embebidos en el .amf. Sin .amf: plan fijo por extension (.cdl + LMT,
     donde el LMT es el .clf o, si no hay, el `cube_path`).
+
+    `notas` y `avisos` son listas opcionales donde se juntan los textos para el
+    usuario: `notas` es informacion (el CDL salio del .amf) y `avisos` es algo
+    que quedo mal o sin hacer.
     """
+    if notas is None:
+        notas = []
+    if avisos is None:
+        avisos = []
     if not amf_path:
         debug_print("  [AVISO] El shot no trae .amf: se usa el plan fijo por extension.")
         return _fallback_plan(look_dir, cube_path)
@@ -630,29 +871,9 @@ def build_effect_plan(look_dir, amf_path=None, cube_path=None):
             continue
 
         if info["has_cdl"]:
-            cdl_path = sibling_look_file(amf_path, ".cdl")
-            if not cdl_path:
-                debug_print(
-                    "    %d. [ERROR] El .amf pide un CDL y no hay .cdl hermano" % index
-                )
-                continue
-            debug_print(
-                "    %d. [APLICAR] CDL -> %s (working space: %s)"
-                % (
-                    index,
-                    os.path.basename(cdl_path),
-                    info["working_space"] or "sin declarar",
-                )
-            )
-            plan.append(
-                {
-                    "type": "OCIOCDLTransform",
-                    "file": cdl_path,
-                    "cccid": read_cccid(cdl_path),
-                    "working_space": info["working_space"] or AMF_WORKING_SPACE,
-                    "label": "CDL",
-                }
-            )
+            spec = _cdl_spec(index, amf_path, info, notas, avisos)
+            if spec:
+                plan.append(spec)
             continue
 
         if info["file"]:
@@ -670,6 +891,11 @@ def build_effect_plan(look_dir, amf_path=None, cube_path=None):
                     debug_print(
                         "    %d. [ERROR] Tampoco hay otro archivo de esa extension"
                         % index
+                    )
+                    _agregar(
+                        avisos,
+                        "%s names '%s', which is not in Look_Files: that LUT was "
+                        "NOT created" % (os.path.basename(amf_path), info["file"]),
                     )
                     continue
             lmt_path = _slash(lmt_path)
@@ -930,6 +1156,52 @@ def match_colorspace_option(node, knob_name, wanted):
     return None
 
 
+def _spec_source(spec):
+    """De donde salen los datos del eslabon, para el log y los carteles."""
+    if spec.get("file"):
+        return os.path.basename(str(spec["file"]))
+    if spec.get("cdl_values"):
+        return "CDL values from the .amf"
+    return "<sin archivo>"
+
+
+def _cdl_knobs_coinciden(node, valores):
+    """True si slope, offset, power y saturation del nodo son los del CDL."""
+    # Un knob de color en su default con los tres canales iguales devuelve UN
+    # numero y no una lista (medido en Nuke 17: slope sin tocar lee 1.0). Se
+    # expande a tres para comparar.
+    def _terna(knob):
+        valor = knob.value()
+        if isinstance(valor, (int, float)):
+            return (float(valor),) * 3
+        return tuple(valor)
+
+    try:
+        leidos = {
+            "slope": _terna(node["slope"]),
+            "offset": _terna(node["offset"]),
+            "power": _terna(node["power"]),
+            "saturation": float(node["saturation"].value()),
+            "read_from_file": bool(node["read_from_file"].value()),
+        }
+    except Exception as e:
+        debug_print("    [ERROR] No se pudieron releer los knobs del CDL: %s" % e)
+        return False
+    if leidos["read_from_file"]:
+        debug_print("    [ERROR] read_from_file quedo prendido.")
+        return False
+    for clave in ("slope", "offset", "power"):
+        if len(leidos[clave]) != 3 or any(
+            abs(a - b) > 1e-6 for a, b in zip(leidos[clave], valores[clave])
+        ):
+            debug_print("    [ERROR] %s quedo en %r" % (clave, leidos[clave]))
+            return False
+    if abs(leidos["saturation"] - valores["saturation"]) > 1e-6:
+        debug_print("    [ERROR] saturation quedo en %r" % leidos["saturation"])
+        return False
+    return True
+
+
 def configure_node(node, spec):
     """Carga el archivo de look y los parametros del .amf en el nodo.
 
@@ -943,7 +1215,26 @@ def configure_node(node, spec):
     ok = True
     motivo = None
 
-    if spec["type"] == "OCIOCDLTransform":
+    if spec["type"] == "OCIOCDLTransform" and spec.get("cdl_values"):
+        # CDL embebido en el .amf: sin archivo, los valores van a mano en los
+        # knobs. read_from_file en False es lo que hace que el nodo use slope,
+        # offset, power y saturation y no un archivo.
+        valores = spec["cdl_values"]
+        cargado = _set_knob(node, "read_from_file", False)
+        cargado = _set_knob(node, "slope", list(valores["slope"])) and cargado
+        cargado = _set_knob(node, "offset", list(valores["offset"])) and cargado
+        cargado = _set_knob(node, "power", list(valores["power"])) and cargado
+        cargado = _set_knob(node, "saturation", valores["saturation"]) and cargado
+        # Sin archivo el nodo nunca queda con hasError: si un setValue fallo o
+        # el knob no tomo el valor, el nodo es una identidad que parece un CDL.
+        # Se relee cada knob y, si no coincide, sube al cartel.
+        if cargado:
+            cargado = _cdl_knobs_coinciden(node, valores)
+        if not cargado:
+            debug_print("    [ERROR] %s no quedo con los valores del CDL." % node.name())
+            motivo = "%s could not take the CDL values from the .amf" % node.name()
+            ok = False
+    elif spec["type"] == "OCIOCDLTransform":
         # read_from_file va PRIMERO: con el knob en False, file y cccid quedan
         # deshabilitados y el nodo ignora el archivo.
         ok = _set_knob(node, "read_from_file", True) and ok
@@ -988,14 +1279,12 @@ def configure_node(node, spec):
         con_error = False
         debug_print("    [WARN] No se pudo leer hasError del nodo: %s" % e)
     if con_error:
+        origen = _spec_source(spec)
         debug_print(
             "    [ERROR] El nodo %s quedo con error: no pudo cargar '%s'."
-            % (node.name(), os.path.basename(str(spec["file"])))
+            % (node.name(), origen)
         )
-        aviso_archivo = "%s could not load '%s'" % (
-            node.name(),
-            os.path.basename(str(spec["file"])),
-        )
+        aviso_archivo = "%s could not load '%s'" % (node.name(), origen)
         motivo = aviso_archivo if not motivo else "%s\n    %s" % (motivo, aviso_archivo)
         ok = False
 
@@ -1023,7 +1312,7 @@ def create_chain(plan, label_suffix=None, avisos=None):
     nodos = []
     for spec in plan:
         debug_print("\n  --- %s ---" % spec["type"])
-        debug_print("    archivo   : %s" % spec["file"])
+        debug_print("    archivo   : %s" % (spec["file"] or _spec_source(spec)))
         if spec.get("cccid"):
             debug_print("    cccid     : %s" % spec["cccid"])
         try:
@@ -1265,11 +1554,20 @@ def _centrar_en_el_hueco(nodos, anchor, siguiente):
 # Colorspace del Read del plate
 # ============================
 
-# Cromaticidades AP0 (rojo, verde, azul; el punto blanco no hace falta). Un EXR
-# ACES2065-1 las declara en su header, y casi siempre ademas el
-# acesImageContainerFlag. Cualquiera de las dos alcanza.
+# Cromaticidades AP0 y AP1 (rojo, verde, azul; el punto blanco es el mismo y no
+# hace falta). Un EXR declara las suyas en el header.
+#
+# Las cromaticidades MANDAN sobre el acesImageContainerFlag. Hay shows que
+# entregan EXR ACEScg (cromaticidades AP1) con el flag en 1, que por estandar
+# significa AP0: medido en ERSO (dailies Sony Venice, 2026-11), contra el
+# EditRef el plate leido como ACEScg + CDL da 0.0029 de error medio en Rec.709
+# y leido como ACES2065-1 da 0.0078, con el rojo corrido +0.014. El flag es una
+# etiqueta que el software de dailies pone por costumbre; las cromaticidades
+# describen los numeros. El flag solo decide si el header no trae cromaticidades.
 _AP0_PRIMARIES = (0.7347, 0.2653, 0.0, 1.0, 0.0001, -0.0770)
+_AP1_PRIMARIES = (0.713, 0.293, 0.165, 0.830, 0.128, 0.044)
 _AP0_TOLERANCIA = 1e-3
+AP1_WORKING_SPACE = "ACEScg"
 
 # Cuantos nodos se sube por el input 0 buscando el Read. Alcanza para un ancla
 # que cuelga de un Reformat, un Crop o un Dot; mas arriba ya no es "el plate".
@@ -1291,41 +1589,75 @@ def find_upstream_read(anchor):
     return None
 
 
-def _es_exr_aces2065(read):
-    """True si el header del EXR dice que la imagen esta en ACES2065-1 (AP0)."""
+def _coinciden(valores, referencia):
+    return all(abs(v - ref) <= _AP0_TOLERANCIA for v, ref in zip(valores, referencia))
+
+
+def exr_gamut(read):
+    """Gamut del EXR segun su header: 'AP0', 'AP1' o None si no se puede saber.
+
+    Primero las cromaticidades; el acesImageContainerFlag solo si el header no
+    las trae (ver el comentario de _AP0_PRIMARIES).
+    """
     try:
         metadata = read.metadata() or {}
     except Exception as e:
         debug_print("  [WARN] No se pudo leer la metadata de %s: %s" % (read.name(), e))
-        return False
+        return None
 
-    flag = metadata.get("exr/acesImageContainerFlag")
+    flag = None
     try:
-        if flag is not None and int(flag) == 1:
-            return True
+        crudo = metadata.get("exr/acesImageContainerFlag")
+        flag = int(crudo) if crudo is not None else None
     except (TypeError, ValueError):
-        pass
+        flag = None
 
     chroma = metadata.get("exr/chromaticities")
-    try:
-        valores = [float(v) for v in chroma][: len(_AP0_PRIMARIES)]
-    except (TypeError, ValueError):
-        return False
-    if len(valores) != len(_AP0_PRIMARIES):
-        return False
-    return all(
-        abs(v - ref) <= _AP0_TOLERANCIA for v, ref in zip(valores, _AP0_PRIMARIES)
-    )
+    valores = []
+    if chroma is not None:
+        try:
+            valores = [float(v) for v in chroma][: len(_AP0_PRIMARIES)]
+        except (TypeError, ValueError):
+            valores = []
+
+    if len(valores) == len(_AP0_PRIMARIES):
+        if _coinciden(valores, _AP0_PRIMARIES):
+            return "AP0"
+        if _coinciden(valores, _AP1_PRIMARIES):
+            if flag == 1:
+                debug_print(
+                    "  [INFO] %s: el header trae acesImageContainerFlag=1 pero "
+                    "cromaticidades AP1. Mandan las cromaticidades: es ACEScg."
+                    % read.name()
+                )
+            return "AP1"
+        # Ni AP0 ni AP1 (un Rec.709 que el software escribe por default, por
+        # ejemplo): no describen un gamut ACES, asi que decide el flag, como
+        # antes de mirar las cromaticidades.
+        debug_print(
+            "  [INFO] %s: cromaticidades que no son AP0 ni AP1, decide el flag (%s)."
+            % (read.name(), flag)
+        )
+
+    if flag == 1:
+        return "AP0"
+    return None
 
 
 def fix_read_colorspace(anchor):
-    """Pone el Read del plate en ACES2065-1 si su EXR es AP0 y el Read dice otra cosa.
+    """Deja el Read del plate leyendo el EXR en el gamut que dice su header.
 
-    La cadena del .amf da por hecho que el plate entra en ACES2065-1. Un Read
-    que se quedo en el default (`scene_linear`, que en los configs ACES es
-    ACEScg) lee AP0 como si fuera AP1: los colores salen corridos ANTES del CDL
-    y ningun look matchea. No se toca un Read en `raw` (es una decision del
-    usuario) ni uno cuyo header no diga AP0.
+    Un Read que se quedo en el default (`scene_linear`, que en los configs ACES
+    es ACEScg) lee un EXR AP0 como si fuera AP1: los colores salen corridos
+    ANTES del CDL y ningun look matchea. Al reves pasa lo mismo: un EXR ACEScg
+    leido como ACES2065-1 tambien sale corrido. Dos casos se corrigen:
+
+      - header AP0 y el Read en otra cosa  -> ACES2065-1
+      - header AP1 y el Read en ACES2065-1 -> ACEScg
+
+    El gamut sale de exr_gamut (cromaticidades primero, el flag solo de
+    respaldo). No se toca un Read en `raw` (es una decision del usuario) ni uno
+    cuyo header no permita saber el gamut.
 
     Devuelve (nota, aviso): `nota` es el texto para el usuario si se cambio el
     Read; `aviso`, si habia que cambiarlo y no se pudo. Los dos pueden ser None.
@@ -1343,24 +1675,37 @@ def fix_read_colorspace(anchor):
     except Exception:
         pass
 
-    if not _es_exr_aces2065(read):
-        debug_print("  [INFO] El header de %s no dice ACES2065-1: no se toca." % read.name())
-        return None, None
-
+    gamut = exr_gamut(read)
     actual = str(read["colorspace"].value())
-    if "aces20651" in _normalize(actual):
-        debug_print("  [OK] %s ya esta en %s." % (read.name(), actual))
+    en_ap0 = "aces20651" in _normalize(actual)
+
+    if gamut == "AP0":
+        if en_ap0:
+            debug_print("  [OK] %s ya esta en %s." % (read.name(), actual))
+            return None, None
+        deseado, nombre_gamut = AMF_WORKING_SPACE, "ACES2065-1"
+    elif gamut == "AP1" and en_ap0:
+        # Un EXR ACEScg leido como ACES2065-1: es el error que dejaba la v0.18
+        # de esta tool en los shows con el flag mal puesto. Se deshace. Si el
+        # Read esta en cualquier otro espacio (el default scene_linear, que en
+        # los configs ACES ya es ACEScg) no se toca.
+        deseado, nombre_gamut = AP1_WORKING_SPACE, "ACEScg"
+    else:
+        debug_print(
+            "  [INFO] %s: header %s, colorspace '%s': no se toca."
+            % (read.name(), gamut or "sin gamut reconocible", actual)
+        )
         return None, None
 
-    opcion = match_colorspace_option(read, "colorspace", AMF_WORKING_SPACE)
+    opcion = match_colorspace_option(read, "colorspace", deseado)
     if not opcion:
         debug_print(
-            "  [ERROR] %s es ACES2065-1 y el config no expone ese colorspace."
-            % read.name()
+            "  [ERROR] %s es %s y el config no expone ese colorspace."
+            % (read.name(), nombre_gamut)
         )
         return None, (
-            "%s is an ACES2065-1 EXR but the project OCIO config has no "
-            "'%s' colorspace to read it with" % (read.name(), AMF_WORKING_SPACE)
+            "%s is an %s EXR but the project OCIO config has no "
+            "'%s' colorspace to read it with" % (read.name(), nombre_gamut, deseado)
         )
 
     if not _set_knob(read, "colorspace", opcion):
@@ -1368,8 +1713,8 @@ def fix_read_colorspace(anchor):
 
     debug_print("  [OK] %s: colorspace '%s' -> '%s'" % (read.name(), actual, opcion))
     return (
-        "%s was reading an ACES2065-1 EXR as '%s'.\nIt is now set to '%s'."
-        % (read.name(), actual, opcion)
+        "%s was reading an %s EXR as '%s'.\nIt is now set to '%s'."
+        % (read.name(), nombre_gamut, actual, opcion)
     ), None
 
 
@@ -1390,11 +1735,12 @@ def _aviso(titulo, texto):
         nuke.message(texto)
 
 
-def _plan_sin_csp(look_dir):
+def _plan_sin_csp(look_dir, notas=None, avisos=None):
     """El plan cuando Look_Files no trae .csp. Devuelve (plan, cancelado).
 
     Elige el .amf (por plate) o, sin .amf, el .cube que acompana al .cdl, y arma
-    el plan con build_effect_plan. Puede abrir el cartel de eleccion.
+    el plan con build_effect_plan. Puede abrir el cartel de eleccion. `notas` y
+    `avisos` juntan los textos para el usuario (ver build_effect_plan).
     """
     # ---- Que plate ----
     entradas = scan_amf_entries(look_dir)
@@ -1433,7 +1779,7 @@ def _plan_sin_csp(look_dir):
                 return [], True
 
     debug_print("  [PLAN SEGUN EL AMF]")
-    return build_effect_plan(look_dir, amf_path, cube_path), False
+    return build_effect_plan(look_dir, amf_path, cube_path, notas, avisos), False
 
 
 def _main_interno():
@@ -1476,6 +1822,12 @@ def _main_interno():
         )
         return
 
+    # Los textos para el usuario se juntan desde el plan y se muestran en UN
+    # cartel al final: `avisos` es lo que quedo mal o sin hacer, `notas` es
+    # informacion (un Read corregido, un CDL que salio del .amf).
+    avisos = []
+    notas = []
+
     # ---- Un .csp le gana a todo ----
     # Si Look_Files trae un .csp, ese es el look del shot y se aplica solo: no
     # se mira ningun .amf, .cdl, .clf ni .cube.
@@ -1486,16 +1838,20 @@ def _main_interno():
         debug_print("  [PLAN] Hay .csp: se usa solo ese, sin buscar nada mas.")
         plan = [csp_spec(csp_path)]
     else:
-        plan, cancelado = _plan_sin_csp(look_dir)
+        plan, cancelado = _plan_sin_csp(look_dir, notas, avisos)
         if cancelado:
             return
 
     if not plan:
         _aviso(
             titulo,
-            "Nothing to apply.\n\n"
+            "Nothing to apply.\n\n%s"
             "The look files live in <shot>/%s/%s (.csp, .amf, .cdl, .clf and .cube)."
-            % (INPUT_DIR_NAME, LOOK_DIR_NAME),
+            % (
+                "".join("%s.\n\n" % a for a in avisos),
+                INPUT_DIR_NAME,
+                LOOK_DIR_NAME,
+            ),
         )
         return
 
@@ -1513,11 +1869,9 @@ def _main_interno():
     )
 
     # ---- Crear ----
-    # Los motivos por los que un nodo queda mal configurado se juntan aca y se
-    # muestran en UN cartel al final, ya cerrado el Undo: primero se termina el
-    # trabajo sobre el Node Graph, despues se le habla al usuario.
-    avisos = []
-    notas = []
+    # Los motivos por los que un nodo queda mal configurado se suman a `avisos`
+    # y se muestran en UN cartel al final, ya cerrado el Undo: primero se
+    # termina el trabajo sobre el Node Graph, despues se le habla al usuario.
     nuke.Undo().begin("AMF")
     try:
         # El ancla se resuelve ANTES de deseleccionar: es el nodo seleccionado.

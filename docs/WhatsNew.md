@@ -11,7 +11,8 @@ platforms: [win, mac]
 ## Unreleased
 
 ## v1.12
-- [fixed] AMF pasa a ACES2065-1 el Read del plate cuando lee un EXR ACES con otro colorspace, y te avisa: antes el look no coincidía con los dailies aunque el CDL estuviera bien.
+- [fixed] AMF ajusta el colorspace del Read del plate al espacio que dice el EXR (ACES2065-1 o ACEScg) y te avisa: antes el look no coincidía con los dailies aunque el CDL estuviera bien.
+- [improved] AMF arma el CDL con los valores que trae adentro el .amf cuando no llegó el .cdl, y te avisa para que lo compares con el EditRef.
 
 ## v1.11
 - [improved] AMF loads a .csp LUT from the shot's Look_Files folder before anything else: when there is one, it applies only that LUT, with linear interpolation in ACEScg.
