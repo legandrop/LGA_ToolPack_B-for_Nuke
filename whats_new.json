@@ -4,6 +4,20 @@
   "name": "LGA ToolPack-B",
   "versions": [
     {
+      "version": "1.12",
+      "items": [
+        {
+          "kind": "fixed",
+          "text": "AMF ajusta el colorspace del Read del plate al espacio que dice el EXR (ACES2065-1 o ACEScg) y te avisa: antes el look no coincidía con los dailies aunque el CDL estuviera bien."
+        },
+        {
+          "kind": "improved",
+          "text": "AMF arma el CDL con los valores que trae adentro el .amf cuando no llegó el .cdl, y te avisa para que lo compares con el EditRef."
+        }
+      ],
+      "date": "2026-11-30"
+    },
+    {
       "version": "1.11",
       "items": [
         {

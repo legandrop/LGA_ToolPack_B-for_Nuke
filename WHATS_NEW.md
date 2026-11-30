@@ -1,5 +1,10 @@
 # What's new in LGA ToolPack-B
 
+## v1.12 (2026-11-30)
+
+- **Improved:** AMF arma el CDL con los valores que trae adentro el .amf cuando no llegó el .cdl, y te avisa para que lo compares con el EditRef.
+- **Fixed:** AMF ajusta el colorspace del Read del plate al espacio que dice el EXR (ACES2065-1 o ACEScg) y te avisa: antes el look no coincidía con los dailies aunque el CDL estuviera bien.
+
 ## v1.11 (2026-10-20)
 
 - **Improved:** AMF loads a .csp LUT from the shot's Look_Files folder before anything else: when there is one, it applies only that LUT, with linear interpolation in ACEScg.
