@@ -4,6 +4,20 @@
   "name": "LGA ToolPack-B",
   "versions": [
     {
+      "version": "1.13",
+      "items": [
+        {
+          "kind": "fixed",
+          "text": "AMF aplica bien los shots que traen dos CDL: cada uno carga su propio .cdl, en vez de repetir el primero."
+        },
+        {
+          "kind": "fixed",
+          "text": "Si falta un archivo que pide el .amf, AMF ya no aplica dos veces el LMT en su lugar: saltea ese paso y te avisa qué archivo falta."
+        }
+      ],
+      "date": "2026-12-02"
+    },
+    {
       "version": "1.12",
       "items": [
         {

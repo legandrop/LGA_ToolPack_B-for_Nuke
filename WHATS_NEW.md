@@ -1,5 +1,10 @@
 # What's new in LGA ToolPack-B
 
+## v1.13 (2026-12-02)
+
+- **Fixed:** AMF aplica bien los shots que traen dos CDL: cada uno carga su propio .cdl, en vez de repetir el primero.
+- **Fixed:** Si falta un archivo que pide el .amf, AMF ya no aplica dos veces el LMT en su lugar: saltea ese paso y te avisa qué archivo falta.
+
 ## v1.12 (2026-11-30)
 
 - **Improved:** AMF arma el CDL con los valores que trae adentro el .amf cuando no llegó el .cdl, y te avisa para que lo compares con el EditRef.
