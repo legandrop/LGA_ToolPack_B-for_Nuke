@@ -91,6 +91,16 @@ El `OCIOFileTransform` queda con `interpolation=linear` (el default del nodo), i
 - **OCIO cachea el LUT por ruta.** Reescribir un `.cube` en el mismo path y volver a crear el nodo en la misma sesion de Nuke devuelve el LUT viejo (medido: identidad tras x0.5 sobre el mismo archivo dio 0.0146 en vez de 0.18). No es un problema de la tool, pero un bench que regenere el LUT tiene que usar nombres distintos o el boton `reload` del nodo.
 - Con un `.cube` x0.5 en ACEScct sobre gris 0.18 el resultado es 0.014609 (calculo independiente: 0.014609); en ACEScg, 0.09. Sirve para confirmar de un vistazo en que espacio esta corriendo.
 
+## El cartel final
+
+Lo que quedo mal (`avisos`) y lo que hay que saber (`notas`) se juntan durante la corrida y salen en UN cartel al final, ya cerrado el Undo. `_cartel` lo arma en HTML con `_html_cartel`, en tres niveles y sin sangrias:
+
+- **Cabecera** en `Color.TEXT_STRONG` y `semibold_css()`: "The color chain was created, but it is incomplete." con avisos, "The color chain was created." con solo notas, o "Nothing to apply." si el plan quedo vacio.
+- **Cada aviso estructurado** (`aviso_estructurado(rotulo, dato, detalle)`, hoy solo el archivo faltante): el rotulo en `Color.WARNING_TEXT`, el dato (el nombre del archivo, lo que hay que pedir) en blanco semibold, y el detalle en el gris del cuerpo. Los avisos de una frase (un nodo con error, un Read corregido) y las notas van en el gris del cuerpo.
+- **Pie** en `Color.TEXT_DIM`: que hacer despues.
+
+El log y el fallback de `nuke.message` reciben el mismo contenido en texto plano (`_texto_plano`, `_aviso_plano`). Capturas de referencia: `TPB_ApplyAMF_MissingFile*.png` y `TPB_ApplyAMF_InfoNote.png` en `_LGA_Release/UI_Captures`, del fixture `tpb_applyamf_avisos.py` del harness.
+
 ## Referencias tecnicas
 
 - `C:\Users\leg4-pc\.nuke\LGA_ToolPack-B\py\LGA_ApplyAMF.py`
@@ -99,6 +109,7 @@ El `OCIOFileTransform` queda con `interpolation=linear` (el default del nodo), i
   - `read_amf`, `_read_look_transform`: los `<lookTransform>` del `.amf` en orden, con `applied`, working space, `file` y los valores del CDL.
   - `_cdl_spec`, `_spec_cdl_embebido`, `_agregar`: el eslabon CDL, del `.cdl` del plate o de los valores embebidos; `_agregar` suma textos al cartel sin repetirlos.
   - `cdl_candidates`, `_elegir_cdl`: los `.cdl` del plate (hermano y sufijos `_02`...) con todas sus correcciones, y la asignacion por valores a cada CDL del `.amf`.
+  - `_cartel`, `_html_cartel`, `aviso_estructurado`, `_texto_plano`, `_aviso_plano`: el cartel final con jerarquia y su version en texto plano para el log; `_aviso` queda para los carteles de una frase.
   - `_lmt_de_reemplazo`: el unico archivo que puede reemplazar a un LUT que el `.amf` nombra y no llego.
   - `find_look_file`, `read_cccid`: el archivo de una extension y el primer id de un `.cdl`, para el plan fijo sin `.amf` (`_fallback_plan`).
   - `_cdl_knobs_coinciden`: relee los knobs del `OCIOCDLTransform` sin archivo para confirmar que tomaron los valores.

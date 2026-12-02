@@ -2,6 +2,8 @@
 
 ## v1.13
 
+- **El cartel final de AMF no tenia jerarquia.** Todo salia en el mismo gris, el nombre del archivo faltante no se distinguia y la lista de avisos llevaba una sangria de cuatro espacios que solo se notaba en la primera linea. Ahora el cartel se arma en HTML: cabecera en blanco semibold, cada archivo faltante con el rotulo `Missing file` en el color de warning y el nombre destacado, la explicacion en gris y el pie atenuado. Igual para el cartel de solo notas y el de "Nothing to apply". `LGA_ApplyAMF v0.20` (sin publicar). [ AMF - Cartel final con jerarquia ]
+
 - **AMF cargaba el mismo `.cdl` en los dos CDL y repetia el LMT.** En ERSO_1071_0100 el `.amf` pide dos CDL, un `.clf` de corrector que no llego y el LMT. La tool resolvia todo CDL como el `.cdl` hermano del `.amf`, asi que el segundo grade repetia el primero e ignoraba `_v001_02.cdl`; y al faltar el `.clf` tomaba cualquier `.clf` de la carpeta, que era el LMT, y lo aplicaba dos veces. Ahora cada CDL toma el `.cdl` del plate con sus mismos valores, y un archivo faltante solo se reemplaza por uno que el `.amf` no nombre; si no hay, el paso no se crea y el cartel dice `Missing file: <nombre>`. `LGA_ApplyAMF v0.20`. [ AMF - Dos CDL y archivo faltante ]
 
 ## v1.12

@@ -75,7 +75,11 @@ ____________________________________________________________________
          reemplaza por otro que el .amf nombra en otro paso (el LMT entraba
          dos veces): solo se reemplaza si hay exactamente un archivo de esa
          extension que el .amf no nombra; si no, el paso no se crea y el
-         cartel dice "Missing file: <nombre>".
+         cartel dice "Missing file" con el nombre. El cartel final tiene
+         jerarquia (_cartel, _html_cartel): cabecera en blanco semibold,
+         cada aviso con rotulo en el color de warning, el nombre del archivo
+         destacado y la explicacion en gris, y el pie atenuado; sin la
+         sangria rara de antes.
   v0.19: Si el .amf pide un CDL y no llego el .cdl, se arma el
          OCIOCDLTransform con los valores embebidos en el .amf (slope,
          offset, power, saturation; read_from_file apagado), en el working
@@ -999,10 +1003,13 @@ def build_effect_plan(look_dir, amf_path=None, cube_path=None, notas=None, aviso
                     )
                     _agregar(
                         avisos,
-                        "Missing file: %s - %s asks for it, but it is not in "
-                        "Look_Files, so that step of the chain was NOT created. "
-                        "Ask for it and run AMF again"
-                        % (info["file"], os.path.basename(amf_path)),
+                        aviso_estructurado(
+                            "Missing file",
+                            info["file"],
+                            "The .amf asks for it, but it is not in Look_Files.\n"
+                            "That step was not created: ask for the file and "
+                            "run AMF again.",
+                        ),
                     )
                     continue
                 debug_print(
@@ -1852,6 +1859,86 @@ def _aviso(titulo, texto):
         nuke.message(texto)
 
 
+def aviso_estructurado(rotulo, dato, detalle):
+    """Un aviso que el cartel muestra en tres niveles.
+
+    `rotulo` dice que paso ("Missing file"), `dato` es lo que el usuario tiene
+    que leer o pedir (el nombre del archivo) y `detalle` explica el efecto y que
+    hacer. Los avisos que son una frase suelta siguen siendo str.
+    """
+    return {"rotulo": rotulo, "dato": dato, "detalle": detalle}
+
+
+def _aviso_plano(aviso):
+    """Un aviso en una linea de texto, para el log y el fallback de Nuke."""
+    if isinstance(aviso, dict):
+        return "%s: %s - %s" % (
+            aviso["rotulo"],
+            aviso["dato"],
+            aviso["detalle"].replace("\n", " "),
+        )
+    return aviso
+
+
+def _texto_plano(cabecera, avisos=(), notas=(), pie=None):
+    """El mismo contenido del cartel, sin formato."""
+    bloques = [cabecera] + [_aviso_plano(a) for a in avisos] + list(notas)
+    if pie:
+        bloques.append(pie)
+    return "\n\n".join(b for b in bloques if b)
+
+
+def _html_cartel(cabecera, avisos=(), notas=(), pie=None):
+    """El cartel con jerarquia: que paso, cada problema, y que hacer.
+
+    Cabecera en blanco semibold; cada aviso estructurado con el rotulo en el
+    color de warning, el dato (el nombre del archivo) en blanco semibold y el
+    detalle en el gris del cuerpo; los avisos de una frase y las notas, en el
+    gris del cuerpo; el pie, atenuado. Sin sangrias: el aire lo dan los
+    margenes de cada parrafo.
+    """
+    import html as _html
+
+    from LGA_UI_Style_ToolPackB import Color, semibold_css
+
+    def esc(texto):
+        return _html.escape(texto).replace("\n", "<br>")
+
+    def parrafo(contenido, color, abajo, fuerte=False):
+        estilo = "margin:0 0 %dpx 0; color:%s;" % (abajo, color)
+        if fuerte:
+            estilo += " " + semibold_css()
+        return '<p style="%s">%s</p>' % (estilo, contenido)
+
+    partes = [parrafo(esc(cabecera), Color.TEXT_STRONG, 16, fuerte=True)]
+    for aviso in avisos:
+        if isinstance(aviso, dict):
+            partes.append(parrafo(esc(aviso["rotulo"]), Color.WARNING_TEXT, 2, True))
+            partes.append(parrafo(esc(aviso["dato"]), Color.TEXT_STRONG, 6, True))
+            partes.append(parrafo(esc(aviso["detalle"]), Color.TEXT, 16))
+        else:
+            partes.append(parrafo(esc(aviso), Color.TEXT, 16))
+    for nota in notas:
+        partes.append(parrafo(esc(nota), Color.TEXT, 16))
+    if pie:
+        partes.append(parrafo(esc(pie), Color.TEXT_DIM, 0))
+    return "".join(partes)
+
+
+def _cartel(titulo, cabecera, avisos=(), notas=(), pie=None, tipo="warning"):
+    """Muestra el cartel del pack (info o warning), con fallback al de Nuke."""
+    plano = _texto_plano(cabecera, avisos, notas, pie)
+    debug_print("[AVISO AL USUARIO] %s" % plano)
+    try:
+        from LGA_UI_MessageBox_ToolPackB import show_info, show_warning
+
+        mostrar = show_warning if tipo == "warning" else show_info
+        mostrar(None, titulo, _html_cartel(cabecera, avisos, notas, pie))
+    except Exception as e:
+        debug_print("  [WARN] No se pudo mostrar el cartel: %s" % e)
+        nuke.message(plano)
+
+
 def _plan_sin_csp(look_dir, notas=None, avisos=None):
     """El plan cuando Look_Files no trae .csp. Devuelve (plan, cancelado).
 
@@ -1960,15 +2047,12 @@ def _main_interno():
             return
 
     if not plan:
-        _aviso(
+        _cartel(
             titulo,
-            "Nothing to apply.\n\n%s"
-            "The look files live in <shot>/%s/%s (.csp, .amf, .cdl, .clf and .cube)."
-            % (
-                "".join("%s.\n\n" % a for a in avisos),
-                INPUT_DIR_NAME,
-                LOOK_DIR_NAME,
-            ),
+            "Nothing to apply.",
+            avisos,
+            pie="The look files live in <shot>/%s/%s (.csp, .amf, .cdl, .clf "
+            "and .cube)." % (INPUT_DIR_NAME, LOOK_DIR_NAME),
         )
         return
 
@@ -2060,26 +2144,18 @@ def _main_interno():
     # La cadena quedo creada, pero si algun nodo no pudo tomar su working space
     # o no pudo cargar su archivo el look sale MAL. Callarlo es el peor final: el usuario ve los nodos en el
     # Node Graph y da por hecho que estan bien.
-    texto_notas = "\n\n".join(notas)
     if avisos:
-        _aviso(
+        _cartel(
             titulo,
-            "The color chain was created, but it is NOT correct:\n\n"
-            "    %s\n\n"
-            "Check the nodes before using them: the look is not being applied "
-            "as intended.%s"
-            % ("\n    ".join(avisos), "\n\n" + texto_notas if texto_notas else ""),
+            "The color chain was created, but it is incomplete.",
+            avisos,
+            notas,
+            pie="Check the nodes before using them: the look is not applied "
+            "as intended.",
         )
     elif notas:
         # Se cambio un knob de un nodo que el usuario no eligio tocar: se avisa.
-        debug_print("[AVISO AL USUARIO] %s" % texto_notas)
-        try:
-            from LGA_UI_MessageBox_ToolPackB import show_info
-
-            show_info(None, titulo, texto_notas)
-        except Exception as e:
-            debug_print("  [WARN] No se pudo mostrar el cartel: %s" % e)
-            nuke.message(texto_notas)
+        _cartel(titulo, "The color chain was created.", notas=notas, tipo="info")
 
 
 def main():
