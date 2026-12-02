@@ -10,6 +10,10 @@ platforms: [win, mac]
 
 ## Unreleased
 
+## v1.13
+- [fixed] AMF aplica bien los shots que traen dos CDL: cada uno carga su propio .cdl, en vez de repetir el primero.
+- [fixed] Si falta un archivo que pide el .amf, AMF ya no aplica dos veces el LMT en su lugar: saltea ese paso y te avisa qué archivo falta.
+
 ## v1.12
 - [fixed] AMF ajusta el colorspace del Read del plate al espacio que dice el EXR (ACES2065-1 o ACEScg) y te avisa: antes el look no coincidía con los dailies aunque el CDL estuviera bien.
 - [improved] AMF arma el CDL con los valores que trae adentro el .amf cuando no llegó el .cdl, y te avisa para que lo compares con el EditRef.

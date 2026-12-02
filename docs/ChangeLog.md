@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.13
+
+- **AMF cargaba el mismo `.cdl` en los dos CDL y repetia el LMT.** En ERSO_1071_0100 el `.amf` pide dos CDL, un `.clf` de corrector que no llego y el LMT. La tool resolvia todo CDL como el `.cdl` hermano del `.amf`, asi que el segundo grade repetia el primero e ignoraba `_v001_02.cdl`; y al faltar el `.clf` tomaba cualquier `.clf` de la carpeta, que era el LMT, y lo aplicaba dos veces. Ahora cada CDL toma el `.cdl` del plate con sus mismos valores, y un archivo faltante solo se reemplaza por uno que el `.amf` no nombre; si no hay, el paso no se crea y el cartel dice `Missing file: <nombre>`. `LGA_ApplyAMF v0.20`. [ AMF - Dos CDL y archivo faltante ]
+
 ## v1.12
 
 - **AMF arma el CDL desde el `.amf` cuando no llega el `.cdl`, y deja de forzar ACES2065-1 en EXR ACEScg.** En ERSO_3045_1200 llego solo el `.amf`: el CDL viene embebido adentro (SOPNode, SatNode) pero la tool solo buscaba el `.cdl` hermano y no creaba nada. Ahora carga esos valores en un `OCIOCDLTransform` sin archivo, en el working space del `.amf`, y avisa que hay que chequearlo contra el EditRef; con `.cdl` y valores distintos usa el `.cdl` y avisa. Ademas la v0.18 pasaba a ACES2065-1 todo EXR con `acesImageContainerFlag`, y ERSO lo trae en 1 con cromaticidades AP1: contra el EditRef, ACEScg da 0.0029 de error y ACES2065-1 0.0078. Ahora mandan las cromaticidades. `LGA_ApplyAMF v0.19`. [ AMF - CDL embebido en el .amf y gamut por cromaticidades ]

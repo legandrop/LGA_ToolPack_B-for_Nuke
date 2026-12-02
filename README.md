@@ -172,11 +172,11 @@ This section groups tools to build setups, edit knobs or speed up repetitive tas
 
 
 
-## <img src="Doc_Media/image5.png" alt="" width="6" height="16" style="margin-right:3px;"> AMF v0.19 | Lega
+## <img src="Doc_Media/image5.png" alt="" width="6" height="16" style="margin-right:3px;"> AMF v0.20 | Lega
 
 Builds the color chain declared by the shot's **.amf** file, which lives next to the plate in `_input/Look_Files`.<br>
 If that folder has a **.csp** LUT, it wins over everything else: AMF loads only the .csp, with linear interpolation and ACEScg working space, and ignores any .amf, .cdl, .clf or .cube.<br>
-Creates only the transforms the .amf marks as not applied, and inserts them below the selected node. If the plate's Read is loading the EXR in the wrong ACES space, AMF switches it to the one the EXR declares (ACES2065-1 or ACEScg) and tells you. If the .amf asks for a CDL and no .cdl file came with it, AMF builds the CDL from the values stored inside the .amf and tells you to check it against the EditRef. Each node gets the working space that part of the chain runs in: ACES2065-1 by default, or whatever the .amf declares -ACEScct for the CDL-. If the shot has several plates, it asks which one to apply, and it can optionally leave a separate copy assigned as the Viewer's Input Process. Without an .amf it applies the shot's loose .cdl, if any, plus one LUT: the .clf or, if there is none, the **.cube**; never both. A .cube's working space comes from the file name (ACEScct, ACEScc, ACEScg, ACES2065-1) and defaults to ACEScct.
+Creates only the transforms the .amf marks as not applied, and inserts them below the selected node. If the plate's Read is loading the EXR in the wrong ACES space, AMF switches it to the one the EXR declares (ACES2065-1 or ACEScg) and tells you. If the .amf asks for a CDL and no .cdl file came with it, AMF builds the CDL from the values stored inside the .amf and tells you to check it against the EditRef. If the .amf has more than one CDL, each one loads the .cdl file with its same values. If a file the .amf asks for is missing, AMF skips that step and tells you which file to ask for. Each node gets the working space that part of the chain runs in: ACES2065-1 by default, or whatever the .amf declares -ACEScct for the CDL-. If the shot has several plates, it asks which one to apply, and it can optionally leave a separate copy assigned as the Viewer's Input Process. Without an .amf it applies the shot's loose .cdl, if any, plus one LUT: the .clf or, if there is none, the **.cube**; never both. A .cube's working space comes from the file name (ACEScct, ACEScc, ACEScg, ACES2065-1) and defaults to ACEScct.
 
 <br>
 

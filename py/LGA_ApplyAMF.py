@@ -1,7 +1,7 @@
 """
 ____________________________________________________________________
 
-  LGA_ApplyAMF v0.19 | Lega
+  LGA_ApplyAMF v0.20 | Lega
 
   Crea en el Node Graph la cadena de color que declara el .amf del shot.
 
@@ -67,6 +67,15 @@ ____________________________________________________________________
         PROJA_1013_0800_VND_cbPlate_v004.amf
         PROJA_1013_0800_VND_cbPlate_v004.cdl
 
+  v0.20: Un .amf con dos CDL (dos nodos de grade en Resolve) carga cada uno
+         de su .cdl: se buscan los .cdl del plate (el hermano y los
+         '_02', '_03'...) y cada CDL toma el que tiene sus mismos valores.
+         Antes los dos cargaban el .cdl hermano y el segundo grade quedaba
+         igual al primero. Un .clf que el .amf nombra y no llego ya no se
+         reemplaza por otro que el .amf nombra en otro paso (el LMT entraba
+         dos veces): solo se reemplaza si hay exactamente un archivo de esa
+         extension que el .amf no nombra; si no, el paso no se crea y el
+         cartel dice "Missing file: <nombre>".
   v0.19: Si el .amf pide un CDL y no llego el .cdl, se arma el
          OCIOCDLTransform con los valores embebidos en el .amf (slope,
          offset, power, saturation; read_from_file apagado), en el working
@@ -483,31 +492,6 @@ def scan_amf_entries(look_dir):
     return scan_look_entries(look_dir, ".amf")
 
 
-def sibling_look_file(amf_path, extension):
-    """El archivo hermano del .amf con la misma base y otra extension.
-
-    Es la forma precisa de resolver el .cdl cuando el shot trae varios
-    plates: 'SHOT_aPlate_v001.amf' -> 'SHOT_aPlate_v001.cdl'. La busqueda
-    'el unico archivo de esa extension' que usa HieroTools no sirve aca,
-    porque en Nuke se elige el plate y en la carpeta hay uno por plate.
-    """
-    candidato = os.path.splitext(amf_path)[0] + extension
-    if os.path.isfile(candidato):
-        return _slash(candidato)
-
-    # Fallback sin distinguir mayusculas: hay carpetas donde el .amf dice
-    # 'cbPLATE' y el .cdl 'cbPlate'.
-    carpeta = os.path.dirname(amf_path)
-    buscado = os.path.basename(candidato).lower()
-    try:
-        for entry in os.scandir(carpeta):
-            if entry.is_file() and entry.name.lower() == buscado:
-                return _slash(entry.path)
-    except OSError:
-        pass
-    return None
-
-
 def read_cccid(cdl_path):
     """Atributo id del primer <ColorCorrection> del .cdl.
 
@@ -743,21 +727,107 @@ def _agregar(lista, texto):
         lista.append(texto)
 
 
-def _cdl_spec(index, amf_path, info, notas, avisos):
+def cdl_candidates(amf_path):
+    """Las correcciones de los .cdl del mismo plate que el .amf, en orden.
+
+    Un .amf puede pedir mas de un CDL (dos nodos de grade en Resolve), y cada
+    uno llega en su propio .cdl con sufijo: 'SHOT_aPlate_v001.cdl' y
+    'SHOT_aPlate_v001_02.cdl' (medido en ERSO_1071_0100). Entran el hermano
+    exacto del .amf y los que empiezan con su nombre + '_', sin distinguir
+    mayusculas; el hermano va primero y el resto por nombre.
+
+    Devuelve una entrada por cada <ColorCorrection> de cada archivo:
+    {path, cccid, values}. Un .cdl que no se puede leer queda con cccid y
+    values en None, para que igual cuente como "llego pero esta roto".
+    """
+    carpeta = os.path.dirname(amf_path)
+    base = os.path.splitext(os.path.basename(amf_path))[0].lower()
+    archivos = []
+    try:
+        for entry in os.scandir(carpeta):
+            if not entry.is_file():
+                continue
+            nombre, ext = os.path.splitext(entry.name)
+            nombre = nombre.lower()
+            if ext.lower() != ".cdl":
+                continue
+            if nombre == base or nombre.startswith(base + "_"):
+                archivos.append((nombre != base, nombre, _slash(entry.path)))
+    except OSError as e:
+        debug_print("  [ERROR] No se pudo listar '%s': %s" % (carpeta, e))
+        return []
+
+    candidatos = []
+    for _no_es_hermano, _nombre, path in sorted(archivos):
+        try:
+            root = ET.parse(path).getroot()
+        except Exception as e:
+            debug_print("  [WARN] No se pudo parsear %s: %s" % (os.path.basename(path), e))
+            candidatos.append({"path": path, "cccid": None, "values": None})
+            continue
+        correcciones = [
+            element for element in root.iter() if _local_tag(element) == "ColorCorrection"
+        ]
+        if not correcciones:
+            candidatos.append({"path": path, "cccid": None, "values": None})
+            continue
+        for element in correcciones:
+            candidatos.append(
+                {
+                    "path": path,
+                    "cccid": element.get("id"),
+                    "values": _read_embedded_cdl(element),
+                }
+            )
+    return candidatos
+
+
+def _elegir_cdl(embebido, candidatos, usados):
+    """El .cdl que corresponde a un CDL del .amf. Devuelve (candidato, por_valores).
+
+    Con valores embebidos manda el que tiene LOS MISMOS valores: es la unica
+    forma segura de saber cual de los .cdl es cual cuando el .amf pide dos. Si
+    ninguno coincide, el siguiente sin usar, en orden (y el llamador avisa). Un
+    .cdl ya asignado a otro CDL del mismo .amf no se vuelve a usar: antes el
+    segundo CDL cargaba el mismo archivo que el primero.
+    """
+    libres = [c for c in candidatos if (c["path"], c["cccid"]) not in usados]
+    if embebido:
+        for candidato in libres:
+            if candidato["values"] and not cdl_values_differ(embebido, candidato["values"]):
+                return candidato, True
+    return (libres[0], False) if libres else (None, False)
+
+
+def _cdl_spec(index, amf_path, info, notas, avisos, usados=None):
     """El eslabon CDL de un <lookTransform>, o None si no se puede armar.
 
-    Prioridad: el .cdl hermano del .amf (como siempre) y, si no llego o no se
-    puede leer, los valores embebidos en el .amf. Si estan los dos y no dicen lo
-    mismo, se usa el .cdl y se avisa: alguien tiene que mirar cual es el bueno.
+    Prioridad: el .cdl del plate que coincide con los valores embebidos en el
+    .amf; sin coincidencia, el siguiente .cdl sin usar (ver _elegir_cdl); y si
+    no queda ninguno o no se puede leer, los valores embebidos en el .amf. Si se
+    usa un .cdl que no dice lo mismo que el .amf, se avisa: alguien tiene que
+    mirar cual es el bueno.
+
+    `usados` es el set de (path, cccid) ya asignados a CDL anteriores del mismo
+    .amf; se le agrega el elegido.
     """
+    if usados is None:
+        usados = set()
     espacio = info["working_space"] or AMF_WORKING_SPACE
     embebido = info.get("cdl_values")
     nombre_amf = os.path.basename(amf_path)
-    cdl_path = sibling_look_file(amf_path, ".cdl")
+    candidato, por_valores = _elegir_cdl(embebido, cdl_candidates(amf_path), usados)
+    cdl_path = candidato["path"] if candidato else None
 
     if cdl_path:
-        cccid = read_cccid(cdl_path)
-        del_archivo = read_cdl_file_values(cdl_path, cccid)
+        usados.add((candidato["path"], candidato["cccid"]))
+        cccid = candidato["cccid"]
+        del_archivo = candidato["values"]
+        if por_valores:
+            debug_print(
+                "    %d. [INFO] %s coincide con los valores del CDL del .amf"
+                % (index, os.path.basename(cdl_path))
+            )
         if del_archivo is None and embebido:
             # Un .cdl que no se puede leer deja al nodo con error; los valores
             # del .amf son el mismo grade y si se pueden usar.
@@ -800,14 +870,14 @@ def _cdl_spec(index, amf_path, info, notas, avisos):
     if embebido:
         _agregar(
             notas,
-            "No .cdl file came with %s, so the CDL was taken from the values "
-            "inside the .amf (working space %s).\n"
+            "%s asks for a CDL that has no .cdl file in Look_Files, so it was "
+            "taken from the values inside the .amf (working space %s).\n"
             "Check the result against the EditRef." % (nombre_amf, espacio),
         )
         return _spec_cdl_embebido(index, info, embebido, espacio)
 
     debug_print(
-        "    %d. [ERROR] El .amf pide un CDL, no hay .cdl hermano y no trae "
+        "    %d. [ERROR] El .amf pide un CDL, no queda .cdl del plate y no trae "
         "valores embebidos" % index
     )
     _agregar(
@@ -835,13 +905,42 @@ def _spec_cdl_embebido(index, info, embebido, espacio):
     }
 
 
+def _lmt_de_reemplazo(look_dir, extension, nombrados):
+    """Un archivo que pueda ser el LUT que el .amf nombra y no llego.
+
+    Solo vale si en la carpeta hay EXACTAMENTE uno de esa extension que el .amf
+    no nombre en ningun paso: es el caso de un LUT renombrado al entregarlo. Un
+    archivo que el .amf ya nombra es otro paso de la cadena (el LMT del show,
+    por ejemplo) y usarlo aca lo aplicaria dos veces. Con varios candidatos no
+    hay forma de saber cual es, y tampoco se adivina.
+    """
+    try:
+        candidatos = sorted(
+            entry.path
+            for entry in os.scandir(look_dir)
+            if entry.is_file()
+            and entry.name.lower().endswith(extension.lower())
+            and entry.name.lower() not in nombrados
+        )
+    except OSError as e:
+        debug_print("  [ERROR] No se pudo listar '%s': %s" % (look_dir, e))
+        return None
+    if len(candidatos) > 1:
+        debug_print(
+            "  [AVISO] Hay %d '%s' que el .amf no nombra: no se adivina cual es"
+            % (len(candidatos), extension)
+        )
+        return None
+    return _slash(candidatos[0]) if candidatos else None
+
+
 def build_effect_plan(look_dir, amf_path=None, cube_path=None, notas=None, avisos=None):
     """Arma la lista de nodos a crear, en orden.
 
     Con .amf: se respeta el orden y el applied de cada lookTransform, y se
-    toman working space y nombre de archivo de ahi. El .cdl se resuelve como
-    hermano del .amf elegido y, si no llego, se usan los valores del CDL
-    embebidos en el .amf. Sin .amf: plan fijo por extension (.cdl + LMT,
+    toman working space y nombre de archivo de ahi. Cada CDL toma el .cdl
+    del plate con sus mismos valores (_cdl_spec, _elegir_cdl) y, si no queda
+    ninguno, los valores del CDL embebidos en el .amf. Sin .amf: plan fijo por extension (.cdl + LMT,
     donde el LMT es el .clf o, si no hay, el `cube_path`).
 
     `notas` y `avisos` son listas opcionales donde se juntan los textos para el
@@ -863,6 +962,12 @@ def build_effect_plan(look_dir, amf_path=None, cube_path=None, notas=None, aviso
         return _fallback_plan(look_dir)
 
     plan = []
+    # Los archivos que el .amf nombra en algun paso: ninguno puede hacer de
+    # reemplazo de otro que falta (el LMT entraba dos veces en ERSO_1071_0100).
+    nombrados = set(
+        info["file"].lower() for info in look_transforms if info["file"]
+    )
+    cdl_usados = set()
     for index, info in enumerate(look_transforms, start=1):
         etiqueta = info["description"] or "<sin descripcion>"
 
@@ -871,7 +976,7 @@ def build_effect_plan(look_dir, amf_path=None, cube_path=None, notas=None, aviso
             continue
 
         if info["has_cdl"]:
-            spec = _cdl_spec(index, amf_path, info, notas, avisos)
+            spec = _cdl_spec(index, amf_path, info, notas, avisos, cdl_usados)
             if spec:
                 plan.append(spec)
             continue
@@ -884,20 +989,32 @@ def build_effect_plan(look_dir, amf_path=None, cube_path=None, notas=None, aviso
                     "    %d. [AVISO] El .amf nombra '%s' y no esta en la carpeta"
                     % (index, info["file"])
                 )
-                lmt_path = find_look_file(
-                    look_dir, os.path.splitext(info["file"])[1]
+                lmt_path = _lmt_de_reemplazo(
+                    look_dir, os.path.splitext(info["file"])[1], nombrados
                 )
                 if not lmt_path:
                     debug_print(
-                        "    %d. [ERROR] Tampoco hay otro archivo de esa extension"
-                        % index
+                        "    %d. [ERROR] No hay otro archivo de esa extension que "
+                        "pueda ser el que falta: el paso NO se crea" % index
                     )
                     _agregar(
                         avisos,
-                        "%s names '%s', which is not in Look_Files: that LUT was "
-                        "NOT created" % (os.path.basename(amf_path), info["file"]),
+                        "Missing file: %s - %s asks for it, but it is not in "
+                        "Look_Files, so that step of the chain was NOT created. "
+                        "Ask for it and run AMF again"
+                        % (info["file"], os.path.basename(amf_path)),
                     )
                     continue
+                debug_print(
+                    "    %d. [AVISO] Se usa en su lugar %s, el unico de esa "
+                    "extension que el .amf no nombra" % (index, os.path.basename(lmt_path))
+                )
+                _agregar(
+                    notas,
+                    "%s asks for %s, which is not in Look_Files.\n%s was used "
+                    "instead: check the result against the EditRef."
+                    % (os.path.basename(amf_path), info["file"], os.path.basename(lmt_path)),
+                )
             lmt_path = _slash(lmt_path)
             espacio_lmt = info["working_space"] or AMF_WORKING_SPACE
             debug_print(
